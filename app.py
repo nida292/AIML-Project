@@ -738,27 +738,104 @@ def load_image(filename: str):
 
 @st.cache_data
 def load_dataset_for_sampling():
-    for p in [PROJECT_ROOT / "data" / "RT_IoT2022.csv", PROJECT_ROOT / "RT_IoT2022.csv"]:
+    candidates = [
+        PROJECT_ROOT / "RT_IoT2022.csv",
+        PROJECT_ROOT / "data" / "RT_IoT2022.csv",
+        PROJECT_ROOT / "sample_traffic_with_labels.csv",
+        PROJECT_ROOT / "data" / "sample_traffic_with_labels.csv",
+    ]
+    for p in candidates:
         if p.exists():
             return pd.read_csv(p)
     return None
 
-def generate_random_sample(n_per_class: int = 4):
+def generate_random_sample(sample_size: int = 35):
     df_full = load_dataset_for_sampling()
-    if df_full is None:
-        fb = PROJECT_ROOT / "data" / "sample_traffic_with_labels.csv"
-        if not fb.exists():
-            fb = PROJECT_ROOT / "data" / "sample_traffic.csv"
-        return pd.read_csv(fb) if fb.exists() else None
-    target_col = "Attack_type" if "Attack_type" in df_full.columns else None
-    if not target_col:
-        return df_full.sample(n=min(48, len(df_full)))
-    samples = []
-    for _, grp in df_full.groupby(target_col):
-        samples.append(grp.sample(n=min(n_per_class, len(grp))))
-    sampled = pd.concat(samples, ignore_index=True).sample(frac=1).reset_index(drop=True)
+    if df_full is not None and len(df_full) > 0:
+        # Truly random shuffled sample without fixed random seed
+        sampled = df_full.sample(n=min(sample_size, len(df_full))).reset_index(drop=True)
+    else:
+        for p in [PROJECT_ROOT / "sample_traffic_with_labels.csv", PROJECT_ROOT / "sample_traffic.csv"]:
+            if p.exists():
+                fb = pd.read_csv(p)
+                sampled = fb.sample(n=min(sample_size, len(fb)), replace=len(fb) < sample_size).reset_index(drop=True)
+                break
+        else:
+            return None
     drop_cols = [c for c in ["Unnamed: 0"] if c in sampled.columns]
     return sampled.drop(columns=drop_cols)
+
+def run_inference_pipeline(df: pd.DataFrame, pipeline, metadata: dict):
+    """Run model inference and compute evaluation metrics if ground-truth exists."""
+    gt_col = None
+    for candidate in ["Attack_type", "attack_type", "Attack_Type", "label", "Label"]:
+        if candidate in df.columns:
+            gt_col = candidate
+            break
+
+    results = predict(df, pipeline, metadata)
+    total = len(results)
+    n_normal = (results["Traffic_Status"] == "Normal").sum()
+    n_malicious = (results["Traffic_Status"] == "Malicious").sum()
+    pct_mal = n_malicious / total * 100 if total else 0
+    n_types = results["Predicted_Attack_Type"].nunique()
+
+    metrics = None
+    if gt_col:
+        y_true = df[gt_col].astype(str)
+        y_pred = results["Predicted_Attack_Type"].astype(str)
+
+        acc = accuracy_score(y_true, y_pred)
+        macro_f1 = f1_score(y_true, y_pred, average="macro", zero_division=0)
+        weighted_f1 = f1_score(y_true, y_pred, average="weighted", zero_division=0)
+
+        y_true_bin = map_to_binary(y_true)
+        y_pred_bin = map_to_binary(y_pred)
+        bin_acc = accuracy_score(y_true_bin, y_pred_bin)
+        bin_f1 = f1_score(y_true_bin, y_pred_bin, pos_label="Malicious", zero_division=0)
+
+        rep_dict = classification_report(y_true, y_pred, output_dict=True, zero_division=0)
+        rep_rows = []
+        for k, v in rep_dict.items():
+            if isinstance(v, dict):
+                rep_rows.append({
+                    "Category": k,
+                    "Precision": f"{v['precision']*100:.1f}%",
+                    "Recall": f"{v['recall']*100:.1f}%",
+                    "F1-Score": f"{v['f1-score']*100:.1f}%",
+                    "Support": int(v["support"])
+                })
+        rep_df = pd.DataFrame(rep_rows)
+
+        unique_labels = sorted(list(set(y_true.unique()) | set(y_pred.unique())))
+        cm_matrix = confusion_matrix(y_true, y_pred, labels=unique_labels)
+
+        metrics = {
+            "has_ground_truth": True,
+            "accuracy": acc,
+            "macro_f1": macro_f1,
+            "weighted_f1": weighted_f1,
+            "binary_acc": bin_acc,
+            "binary_f1": bin_f1,
+            "report_df": rep_df,
+            "confusion_matrix": cm_matrix,
+            "labels": unique_labels,
+            "y_true": y_true,
+            "y_pred": y_pred,
+            "gt_col": gt_col
+        }
+
+    return {
+        "df": df,
+        "results": results,
+        "total": total,
+        "n_normal": n_normal,
+        "n_malicious": n_malicious,
+        "pct_mal": pct_mal,
+        "n_types": n_types,
+        "has_gt": gt_col is not None,
+        "metrics": metrics
+    }
 
 def img_panel(label: str, dot_color: str, path: str):
     panel_html = (
@@ -1119,7 +1196,7 @@ elif page == "Predict":
               <span class="section-label">Source Option 1</span>
               <div class="section-title" style="margin-bottom:8px;">Upload Network CSV</div>
               <div style="font-size:13px;color:var(--lavender);line-height:1.6;margin-bottom:12px;">
-                Upload a network traffic flow CSV. Features will be validated and classified. If an <code>Attack_type</code> column is included, model performance metrics will be calculated automatically.
+                Upload a custom network traffic flow CSV. Features will be validated and classified. If an <code>Attack_type</code> column is included, model performance metrics will be calculated automatically.
               </div>
             """, unsafe_allow_html=True)
 
@@ -1130,12 +1207,20 @@ elif page == "Predict":
                 help="Accepts CSV files with network flow features."
             )
 
+            current_sig = f"{uploaded_file.name}_{uploaded_file.size}" if uploaded_file is not None else None
+            # Auto-detect if file has changed or was removed
+            if current_sig != st.session_state.get("last_uploaded_sig"):
+                st.session_state["last_uploaded_sig"] = current_sig
+                st.session_state["upload_data"] = None
+                if st.session_state.get("active_source") == "upload":
+                    st.session_state["active_source"] = None
+
             if uploaded_file is not None:
                 try:
                     uploaded_raw = pd.read_csv(uploaded_file)
                     gt_present = any(
                         c in uploaded_raw.columns
-                        for c in ["Attack_type", "attack_type", "Attack_Type", "Label", "label", "Traffic_Status"]
+                        for c in ["Attack_type", "attack_type", "Attack_Type", "label", "Label"]
                     )
                     gt_badge = '<span style="color:#C6F66A;font-weight:600;">✓ Ground-truth label found</span>' if gt_present else '<span style="color:var(--muted);">Features only (no labels)</span>'
                     st.markdown(
@@ -1145,9 +1230,29 @@ elif page == "Predict":
                         unsafe_allow_html=True
                     )
                     if st.button("⚡  Predict on Uploaded CSV", key="btn_run_uploaded", type="primary", use_container_width=True):
-                        st.session_state["active_source"] = "upload"
-                        st.session_state["uploaded_file_name"] = uploaded_file.name
-                        st.session_state["uploaded_df"] = uploaded_raw
+                        with st.spinner(f"Analyzing {len(uploaded_raw):,} uploaded records…"):
+                            processed = run_inference_pipeline(uploaded_raw, pipeline, metadata)
+                            processed["filename"] = uploaded_file.name
+                            processed["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            st.session_state["upload_data"] = processed
+                            st.session_state["active_source"] = "upload"
+
+                            # Update session state for Model Performance page
+                            if processed["has_gt"]:
+                                st.session_state["latest_batch_metrics"] = {
+                                    "source": f"Uploaded CSV: {uploaded_file.name}",
+                                    "has_ground_truth": True,
+                                    "accuracy": processed["metrics"]["accuracy"],
+                                    "macro_f1": processed["metrics"]["macro_f1"],
+                                    "weighted_f1": processed["metrics"]["weighted_f1"],
+                                    "binary_acc": processed["metrics"]["binary_acc"],
+                                    "binary_f1": processed["metrics"]["binary_f1"],
+                                    "total_records": processed["total"],
+                                    "timestamp": processed["timestamp"],
+                                    "report_df": processed["metrics"]["report_df"],
+                                    "confusion_matrix": processed["metrics"]["confusion_matrix"],
+                                    "labels": processed["metrics"]["labels"]
+                                }
                 except Exception as e:
                     st.error(f"Error reading uploaded CSV: {e}")
 
@@ -1159,44 +1264,94 @@ elif page == "Predict":
               <span class="section-label">Source Option 2</span>
               <div class="section-title" style="margin-bottom:8px;">Live RT-IoT2022 Sample</div>
               <div style="font-size:13px;color:var(--lavender);line-height:1.6;margin-bottom:12px;">
-                Draw 48 fresh random flows from the benchmark RT-IoT2022 dataset spanning all 12 attack &amp; normal categories (4 flows per category). Ground truth is automatically verified and performance is updated.
+                Draw fresh random network flows from the RT-IoT2022 dataset. Every click shuffles and selects a new random set with dynamic distributions.
               </div>
             """, unsafe_allow_html=True)
 
-            st.markdown("<div style='margin-top:22px;'></div>", unsafe_allow_html=True)
+            sample_size = st.selectbox(
+                "Records to sample",
+                options=[25, 35, 45, 60],
+                index=1,
+                key="sample_size_select",
+                help="Select the number of records to randomly draw and shuffle from RT-IoT2022."
+            )
+
             if st.button("🎲  Generate & Predict Random Sample", key="btn_run_sample", type="secondary", use_container_width=True):
-                with st.spinner("Sampling 48 flows from RT-IoT2022 across all 12 categories…"):
-                    new_sample = generate_random_sample(n_per_class=4)
-                    st.session_state["active_source"] = "sample"
-                    st.session_state["sample_data"] = new_sample
-                    st.session_state["sample_count"] = st.session_state.get("sample_count", 0) + 1
+                with st.spinner(f"Sampling {sample_size} random flows from RT-IoT2022…"):
+                    new_sample = generate_random_sample(sample_size=sample_size)
+                    if new_sample is not None and len(new_sample) > 0:
+                        sample_count = st.session_state.get("sample_count", 0) + 1
+                        st.session_state["sample_count"] = sample_count
+                        processed = run_inference_pipeline(new_sample, pipeline, metadata)
+                        processed["sample_id"] = sample_count
+                        processed["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        st.session_state["sample_data"] = processed
+                        st.session_state["active_source"] = "sample"
+
+                        # Update session state for Model Performance page
+                        if processed["has_gt"]:
+                            st.session_state["latest_batch_metrics"] = {
+                                "source": f"Generated Sample #{sample_count} ({sample_size} records)",
+                                "has_ground_truth": True,
+                                "accuracy": processed["metrics"]["accuracy"],
+                                "macro_f1": processed["metrics"]["macro_f1"],
+                                "weighted_f1": processed["metrics"]["weighted_f1"],
+                                "binary_acc": processed["metrics"]["binary_acc"],
+                                "binary_f1": processed["metrics"]["binary_f1"],
+                                "total_records": processed["total"],
+                                "timestamp": processed["timestamp"],
+                                "report_df": processed["metrics"]["report_df"],
+                                "confusion_matrix": processed["metrics"]["confusion_matrix"],
+                                "labels": processed["metrics"]["labels"]
+                            }
+                    else:
+                        st.error("Could not load dataset for sampling.")
 
             sample_cnt = st.session_state.get("sample_count", 0)
-            if sample_cnt > 0:
+            if sample_cnt > 0 and st.session_state.get("sample_data") is not None:
+                last_sample = st.session_state["sample_data"]
                 st.markdown(
                     f'<div style="font-family:\'JetBrains Mono\',monospace;font-size:11.5px;color:var(--lavender);margin-top:12px;background:rgba(33,22,43,0.6);padding:8px 12px;border-radius:6px;border:1px solid var(--border);">'
-                    f'🎲 Last generated sample: <strong>Sample #{sample_cnt}</strong> (48 flows across 12 categories)'
+                    f'🎲 Current Generated Sample: <strong>Batch #{last_sample.get("sample_id", sample_cnt)}</strong> ({last_sample["total"]} flows shuffled)'
                     f'</div>',
                     unsafe_allow_html=True
                 )
             st.markdown("</div>", unsafe_allow_html=True)
 
-        # Resolve active input dataset
+        # ── Resolve strictly isolated active data source ──
         active_source = st.session_state.get("active_source")
-        input_df = None
-        source_title = ""
+        active = None
+        source_banner_html = ""
 
-        if active_source == "sample" and "sample_data" in st.session_state and st.session_state["sample_data"] is not None:
-            input_df = st.session_state["sample_data"]
-            n = st.session_state.get("sample_count", 1)
-            source_title = f"🎲 Live Random Sample #{n} (48 records · 12 RT-IoT2022 categories)"
+        if active_source == "upload" and st.session_state.get("upload_data") is not None:
+            active = st.session_state["upload_data"]
+            source_banner_html = f"""
+            <div class="alert alert-info" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <strong>Active Inference: Uploaded CSV</strong><br>
+                <span style="font-size:12px;color:var(--lavender);">Filename: <strong>{active['filename']}</strong></span>
+              </div>
+              <div style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--lime);">
+                {active['total']:,} records analysed &nbsp;·&nbsp; {active['df'].shape[1]} columns
+              </div>
+            </div>
+            """
 
-        elif active_source == "upload" and "uploaded_df" in st.session_state and st.session_state["uploaded_df"] is not None:
-            input_df = st.session_state["uploaded_df"]
-            fn = st.session_state.get("uploaded_file_name", "Uploaded CSV")
-            source_title = f"📂 Uploaded CSV: {fn} ({len(input_df):,} records)"
+        elif active_source == "sample" and st.session_state.get("sample_data") is not None:
+            active = st.session_state["sample_data"]
+            source_banner_html = f"""
+            <div class="alert alert-info" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <strong>Active Inference: Generated Sample</strong><br>
+                <span style="font-size:12px;color:var(--lavender);">Selection: <strong>Fresh Random Sample (Batch #{active['sample_id']} · Shuffled)</strong></span>
+              </div>
+              <div style="font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--lime);">
+                {active['total']:,} records analysed &nbsp;·&nbsp; {active['df'].shape[1]} columns
+              </div>
+            </div>
+            """
 
-        if input_df is None:
+        if active is None:
             st.markdown("<br>", unsafe_allow_html=True)
             if uploaded_file is not None:
                 st.markdown(
@@ -1211,84 +1366,27 @@ elif page == "Predict":
 
         else:
             try:
-                # Check for ground-truth column
-                gt_col = None
-                for candidate in ["Attack_type", "attack_type", "Attack_Type", "label", "Label"]:
-                    if candidate in input_df.columns:
-                        gt_col = candidate
-                        break
-
-                with st.spinner("Classifying network traffic flows…"):
-                    results = predict(input_df, pipeline, metadata)
-
-                total = len(results)
-                n_normal = (results["Traffic_Status"] == "Normal").sum()
-                n_malicious = (results["Traffic_Status"] == "Malicious").sum()
-                pct_mal = n_malicious / total * 100 if total else 0
-                n_types = results["Predicted_Attack_Type"].nunique()
+                results = active["results"]
+                total = active["total"]
+                n_normal = active["n_normal"]
+                n_malicious = active["n_malicious"]
+                pct_mal = active["pct_mal"]
+                n_types = active["n_types"]
+                input_df = active["df"]
 
                 st.markdown("<hr>", unsafe_allow_html=True)
+                st.markdown(source_banner_html, unsafe_allow_html=True)
 
-                # Active Data Banner
-                st.markdown(
-                    f'<div class="alert alert-info" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">'
-                    f'<span><strong>Active Inference:</strong> {source_title}</span>'
-                    f'<span style="font-family:\'JetBrains Mono\',monospace;font-size:12px;color:var(--lime);">'
-                    f'{total:,} flows analysed &nbsp;·&nbsp; {input_df.shape[1]} columns'
-                    f'</span>'
-                    f'</div>',
-                    unsafe_allow_html=True
-                )
-
-                # If Ground Truth is available, calculate and update model performance!
-                if gt_col:
-                    y_true = input_df[gt_col].astype(str)
-                    y_pred = results["Predicted_Attack_Type"].astype(str)
-
-                    acc = accuracy_score(y_true, y_pred)
-                    macro_f1 = f1_score(y_true, y_pred, average="macro", zero_division=0)
-                    weighted_f1 = f1_score(y_true, y_pred, average="weighted", zero_division=0)
-
-                    # Binary metrics (Normal vs Malicious)
-                    y_true_bin = map_to_binary(y_true)
-                    y_pred_bin = map_to_binary(y_pred)
-                    bin_acc = accuracy_score(y_true_bin, y_pred_bin)
-                    bin_f1 = f1_score(y_true_bin, y_pred_bin, pos_label="Malicious", zero_division=0)
-
-                    # Classification report
-                    rep_dict = classification_report(y_true, y_pred, output_dict=True, zero_division=0)
-                    rep_rows = []
-                    for k, v in rep_dict.items():
-                        if isinstance(v, dict):
-                            rep_rows.append({
-                                "Category": k,
-                                "Precision": f"{v['precision']*100:.1f}%",
-                                "Recall": f"{v['recall']*100:.1f}%",
-                                "F1-Score": f"{v['f1-score']*100:.1f}%",
-                                "Support": int(v["support"])
-                            })
-                    rep_df = pd.DataFrame(rep_rows)
-
-                    unique_labels = sorted(list(set(y_true.unique()) | set(y_pred.unique())))
-                    cm_matrix = confusion_matrix(y_true, y_pred, labels=unique_labels)
-
-                    # Update session state for the Model Performance page & Sidebar
-                    st.session_state["latest_batch_metrics"] = {
-                        "source": source_title,
-                        "has_ground_truth": True,
-                        "accuracy": acc,
-                        "macro_f1": macro_f1,
-                        "weighted_f1": weighted_f1,
-                        "binary_acc": bin_acc,
-                        "binary_f1": bin_f1,
-                        "total_records": total,
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "report_df": rep_df,
-                        "confusion_matrix": cm_matrix,
-                        "labels": unique_labels,
-                    }
-
+                # Ground Truth Model Performance (Only if ground-truth labels exist!)
+                if active["has_gt"] and active["metrics"] is not None:
+                    m = active["metrics"]
+                    acc = m["accuracy"]
+                    macro_f1 = m["macro_f1"]
+                    weighted_f1 = m["weighted_f1"]
+                    bin_acc = m["binary_acc"]
+                    bin_f1 = m["binary_f1"]
                     correct_count = int(round(acc * total))
+
                     st.markdown(
                         f'<span class="section-label" style="color:var(--lime);">Verified Evaluation · Ground Truth Comparison</span>'
                         f'<div class="section-title">Batch Model Performance (Live)</div>',
@@ -1332,8 +1430,8 @@ elif page == "Predict":
                             fig.patch.set_facecolor('#2A1E38')
                             ax.set_facecolor('#2A1E38')
                             sns.heatmap(
-                                cm_matrix, annot=True, fmt='d', cmap='Purples',
-                                xticklabels=unique_labels, yticklabels=unique_labels,
+                                m["confusion_matrix"], annot=True, fmt='d', cmap='Purples',
+                                xticklabels=m["labels"], yticklabels=m["labels"],
                                 ax=ax, cbar=False, annot_kws={"size": 9}
                             )
                             ax.tick_params(colors='#F5F0E8', labelsize=8)
@@ -1346,21 +1444,15 @@ elif page == "Predict":
                             plt.close(fig)
                         with cm_col2:
                             st.markdown('<span class="section-label">Per-Class Report</span>', unsafe_allow_html=True)
-                            st.dataframe(rep_df, use_container_width=True)
+                            st.dataframe(m["report_df"], use_container_width=True)
 
                 else:
                     st.markdown(
-                        f'<div class="alert alert-info">ℹ️ <strong>Unlabeled Data:</strong> The uploaded file does not include an <code>Attack_type</code> ground truth column. Traffic classifications and summary distributions are displayed below. To benchmark accuracy on your own dataset, include the <code>Attack_type</code> column.</div>',
+                        f'<div class="alert alert-info">ℹ️ <strong>Unlabeled Data:</strong> The active dataset does not include an <code>Attack_type</code> ground truth column. Traffic classifications and summary distributions are displayed below. To benchmark accuracy on your own dataset, include the <code>Attack_type</code> column.</div>',
                         unsafe_allow_html=True
                     )
 
                 st.markdown('<span class="section-label">Inference Results</span><div class="section-title">Prediction Summary</div>', unsafe_allow_html=True)
-
-                total       = len(results)
-                n_normal    = (results["Traffic_Status"] == "Normal").sum()
-                n_malicious = (results["Traffic_Status"] == "Malicious").sum()
-                pct_mal     = n_malicious / total * 100 if total else 0
-                n_types     = results["Predicted_Attack_Type"].nunique()
 
                 st.markdown(f"""
                 <div class="kpi-grid-4">
@@ -1396,10 +1488,13 @@ elif page == "Predict":
                     st.bar_chart(results["Predicted_Attack_Type"].value_counts())
 
                 with st.expander("📋  View all predictions and flow details"):
-                    if gt_col:
-                        match_series = (y_true == y_pred).map({True: "✓ Match", False: "✗ Misclassified"})
+                    if active["has_gt"] and active["metrics"] is not None:
+                        m = active["metrics"]
+                        y_t = m["y_true"]
+                        y_p = m["y_pred"]
+                        match_series = (y_t == y_p).map({True: "✓ Match", False: "✗ Misclassified"})
                         comparison_df = pd.DataFrame({
-                            "True_Attack_Type": y_true.values,
+                            "True_Attack_Type": y_t.values,
                             "Predicted_Attack_Type": results["Predicted_Attack_Type"].values,
                             "Verdict": match_series.values,
                             "Traffic_Status": results["Traffic_Status"].values,
